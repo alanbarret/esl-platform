@@ -17,7 +17,7 @@ import { existsSync } from 'node:fs';
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
 function parseArgs(argv) {
-  const args = { fps: 24, w: 720, h: 720, duration: null };
+  const args = { fps: 24, w: 720, h: 720, duration: null, view: 'front' };
   const positional = [];
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -25,6 +25,7 @@ function parseArgs(argv) {
     else if (a === '--w') args.w = parseInt(argv[++i], 10);
     else if (a === '--h') args.h = parseInt(argv[++i], 10);
     else if (a === '--duration') args.duration = parseFloat(argv[++i]);
+    else if (a === '--view') args.view = argv[++i];           // front|side|back|left
     else positional.push(a);
   }
   if (positional.length < 2) {
@@ -70,7 +71,7 @@ async function main() {
   const { server, port } = await startStaticServer(args.input, __dirname);
   console.log('Static server on', port);
 
-  const url = `http://127.0.0.1:${port}/viewer.html?model=/model.glb&w=${args.w}&h=${args.h}&fps=${args.fps}`;
+  const url = `http://127.0.0.1:${port}/viewer.html?model=/model.glb&w=${args.w}&h=${args.h}&fps=${args.fps}&view=${encodeURIComponent(args.view)}`;
   console.log('URL:', url);
 
   const browser = await puppeteer.launch({

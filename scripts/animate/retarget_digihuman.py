@@ -333,6 +333,119 @@ def solve_body_frame(pose, rig, vis_threshold=0.75):
     pw = np.array(pose)
     arr_w = np.array([mp_to_world(pw[i, :3]) for i in range(len(pw))])
 
+    # ----- Two-bone arm IK -----------------------------------------------
+    # The rotation-only retargeter places the avatar's wrist at
+    # `shoulder + avatar_arm_length * direction`. If the source person's arm
+    # is shorter than the avatar's, the avatar's hand overshoots the
+    # body-relative position the source actually had.
+    #
+    # To fix this we rewrite `arr_w[elbow]` and `arr_w[wrist]` for each side
+    # so the downstream LookRotation math produces shoulder + forearm
+    # rotations whose resulting wrist position lands on the source's
+    # wrist position in body-relative coordinates (scaled to avatar units).
+    #
+    # Algorithm (per side):
+    #   1. Compute the source's shoulder->wrist vector in source meters.
+    #   2. Scale by (avatar_arm_len / source_arm_len) so it lands at the
+    #      equivalent body-relative position in avatar units.
+    #   3. Use the law of cosines to find where the elbow must be on the
+    #      circle perpendicular to the shoulder->wrist line so both bone
+    #      lengths are satisfied.
+    #   4. Use the source's own elbow direction (projected off the
+    #      shoulder->wrist axis) as the pole hint so the avatar's elbow
+    #      bends the same way (back vs forward).
+    def _ik_arm(sh_idx, el_idx, wr_idx, side_letter):
+        sh  = arr_w[sh_idx].copy()
+        el  = arr_w[el_idx].copy()
+        wr  = arr_w[wr_idx].copy()
+        src_upper_vec = el - sh
+        src_fore_vec  = wr - el
+        src_upper_len = float(np.linalg.norm(src_upper_vec))
+        src_fore_len  = float(np.linalg.norm(src_fore_vec))
+        if src_upper_len < 1e-6 or src_fore_len < 1e-6:
+            return
+        side = 'Left' if side_letter == 'L' else 'Right'
+        sh_world  = rig.world_pos(f'{side}Arm')
+        el_world  = rig.world_pos(f'{side}ForeArm')
+        wr_world  = rig.world_pos(f'{side}Hand')
+        if sh_world is None or el_world is None or wr_world is None:
+            return
+        upper_len = float(np.linalg.norm(el_world - sh_world))
+        fore_len  = float(np.linalg.norm(wr_world - el_world))
+        if upper_len < 1e-6 or fore_len < 1e-6:
+            return
+
+        src_arm_len = src_upper_len + src_fore_len
+        avatar_arm_len = upper_len + fore_len
+        scale = avatar_arm_len / src_arm_len
+
+        src_sw = wr - sh
+        target_sw = src_sw * scale
+        d = float(np.linalg.norm(target_sw))
+        max_reach = avatar_arm_len * 0.999
+        if d > max_reach:
+            target_sw = target_sw * (max_reach / d)
+            d = max_reach
+        if d < 1e-6:
+            return
+        axis_dir = target_sw / d
+
+        # Law of cosines: distance from shoulder to the elbow's projection
+        # onto the shoulder->wrist axis, plus perpendicular height.
+        a_proj = (upper_len * upper_len - fore_len * fore_len + d * d) / (2.0 * d)
+        h_sq = upper_len * upper_len - a_proj * a_proj
+        if h_sq < 0: h_sq = 0
+        h = math.sqrt(h_sq)
+
+        # Pole hint: source elbow's perpendicular offset from its own
+        # shoulder-to-wrist axis. We keep the same bending direction.
+        src_sw_len = float(np.linalg.norm(src_sw))
+        if src_sw_len > 1e-6:
+            src_sw_dir = src_sw / src_sw_len
+            src_elbow_rel = el - sh
+            src_perp = src_elbow_rel - src_sw_dir * float(np.dot(src_elbow_rel, src_sw_dir))
+            sp_len = float(np.linalg.norm(src_perp))
+        else:
+            sp_len = 0.0
+            src_perp = None
+        if sp_len > 1e-6:
+            # Re-express the source's perpendicular direction in the new
+            # axis frame. We strip out any leftover axis-aligned component
+            # under the avatar's axis_dir.
+            pole_dir = src_perp / sp_len
+            pole_axis_dot = float(np.dot(pole_dir, axis_dir))
+            pole_dir = pole_dir - axis_dir * pole_axis_dot
+            pdn = float(np.linalg.norm(pole_dir))
+            if pdn > 1e-6:
+                pole_dir = pole_dir / pdn
+            else:
+                pole_dir = None
+        else:
+            pole_dir = None
+        if pole_dir is None:
+            # Fallback: bend toward -Z (subject back). In our world +Z is
+            # toward the camera, so -Z is into the body's back \u2014 natural
+            # elbow bend for arms in front.
+            fallback = np.array([0.0, 0.0, -1.0])
+            fallback = fallback - axis_dir * float(np.dot(fallback, axis_dir))
+            fbn = float(np.linalg.norm(fallback))
+            if fbn < 1e-6:
+                # axis_dir was nearly +/-Z; pick -Y as the bend direction.
+                fallback = np.array([0.0, -1.0, 0.0])
+                fallback = fallback - axis_dir * float(np.dot(fallback, axis_dir))
+                fbn = float(np.linalg.norm(fallback))
+                if fbn < 1e-6:
+                    return
+            pole_dir = fallback / fbn
+
+        new_el = sh + axis_dir * a_proj + pole_dir * h
+        new_wr = sh + target_sw
+        arr_w[el_idx] = new_el
+        arr_w[wr_idx] = new_wr
+
+    _ik_arm(LM.L_SHOULDER, LM.L_ELBOW, LM.L_WRIST, 'L')
+    _ik_arm(LM.R_SHOULDER, LM.R_ELBOW, LM.R_WRIST, 'R')
+
     # Check per-side visibility: only retarget the arm if the elbow AND wrist are visible.
     # Visibility is the 4th column when present.
     has_vis = pw.shape[1] >= 4
@@ -431,6 +544,96 @@ def solve_body_frame(pose, rig, vis_threshold=0.75):
         local_q = quat_mul(quat_inverse(parent_anim_world), anim_world_q)
         out[bone_name] = quat_normalize(local_q)
 
+    # ----- Clavicle / shoulder bone retargeting --------------------------
+    # The arm bones above pivot from the avatar's `LeftArm` / `RightArm`
+    # socket positions, which are children of `LeftShoulder` / `RightShoulder`
+    # (the clavicle bones). When the source person lifts or rolls the
+    # shoulders, the clavicle rotates and the arm socket moves. Without
+    # animating the clavicle the avatar's arms swing only around a fixed
+    # socket \u2014 looks unnatural for high-reach signs.
+    #
+    # We compute the clavicle rotation by aligning the avatar's REST
+    # `Shoulder \u2192 Arm` direction with the observed `chest_mid \u2192
+    # shoulder_landmark` direction (chest_mid = midpoint of the two pose
+    # shoulder landmarks, which is anatomically close to the rig's `Spine2`).
+    chest_mid = (arr_w[LM.L_SHOULDER] + arr_w[LM.R_SHOULDER]) * 0.5
+    for side_letter, shoulder_lm_idx, side in (
+        ('L', LM.L_SHOULDER, 'Left'),
+        ('R', LM.R_SHOULDER, 'Right'),
+    ):
+        if side_letter == 'L' and not left_visible: continue
+        if side_letter == 'R' and not right_visible: continue
+        shoulder_bone = f'{side}Shoulder'
+        arm_bone      = f'{side}Arm'
+        if shoulder_bone not in rig.name_to_idx: continue
+        if arm_bone not in rig.name_to_idx:      continue
+        sh_rest_pos  = rig.world_pos(shoulder_bone)
+        arm_rest_pos = rig.world_pos(arm_bone)
+        if sh_rest_pos is None or arm_rest_pos is None: continue
+        rest_dir = arm_rest_pos - sh_rest_pos
+        rdn = float(np.linalg.norm(rest_dir))
+        if rdn < 1e-6: continue
+        rest_dir = rest_dir / rdn
+        obs_dir = arr_w[shoulder_lm_idx] - chest_mid
+        odn = float(np.linalg.norm(obs_dir))
+        if odn < 1e-6: continue
+        obs_dir = obs_dir / odn
+        # World rotation that maps rest_dir \u2192 obs_dir.
+        dot = float(np.clip(np.dot(rest_dir, obs_dir), -1.0, 1.0))
+        if dot > 0.99999:
+            delta_world = quat_identity()
+        elif dot < -0.99999:
+            # 180\u00b0 \u2014 unlikely, pick any orthogonal axis.
+            axis = np.cross(rest_dir, np.array([0.0, 0.0, 1.0]))
+            if np.linalg.norm(axis) < 1e-6:
+                axis = np.cross(rest_dir, np.array([1.0, 0.0, 0.0]))
+            axis = axis / np.linalg.norm(axis)
+            delta_world = np.array([axis[0], axis[1], axis[2], 0.0])
+        else:
+            axis = np.cross(rest_dir, obs_dir)
+            axis = axis / np.linalg.norm(axis)
+            ang = math.acos(dot)
+            s = math.sin(ang / 2.0)
+            delta_world = np.array([axis[0]*s, axis[1]*s, axis[2]*s, math.cos(ang/2.0)])
+        sh_idx = rig.name_to_idx[shoulder_bone]
+        new_world_q = quat_mul(delta_world, rig.rest_world_q[sh_idx])
+        # Convert to local.
+        par_idx = rig.node_parent.get(sh_idx)
+        parent_world = rig.rest_world_q.get(par_idx, quat_identity()) if par_idx is not None else quat_identity()
+        local_q = quat_mul(quat_inverse(parent_world), new_world_q)
+        out[shoulder_bone] = quat_normalize(local_q)
+        animated_world_q[shoulder_bone] = new_world_q
+
+    # When the shoulder is animated, the Arm bone's parent-world has changed.
+    # The Arm's local_q was originally computed against the REST shoulder world
+    # (via the parent walk inside the BODY_ORDER loop), so we need to re-bake
+    # it against the now-animated shoulder. The ForeArm's local was likewise
+    # computed against the Arm's animated-world that was BUILT WITH the rest
+    # shoulder, so its local is invalidated when we re-bake Arm. The same
+    # cascade propagation continues to Hand if the hand solver is called
+    # downstream (handled separately via forearm_anim_world_q).
+    #
+    # The fix: for each side whose shoulder we just animated, re-bake the
+    # local rotations of `{Side}Arm` and `{Side}ForeArm` against the actual
+    # animated parent world quats. The bones' WORLD-space rotations
+    # (`animated_world_q`) are correct \u2014 we just need consistent locals.
+    for side in ('Left', 'Right'):
+        sh_key = f'{side}Shoulder'
+        if sh_key not in animated_world_q:
+            continue
+        # Arm: re-bake against animated shoulder.
+        arm_key = f'{side}Arm'
+        if arm_key in animated_world_q and arm_key in out:
+            arm_world = animated_world_q[arm_key]
+            out[arm_key] = quat_normalize(
+                quat_mul(quat_inverse(animated_world_q[sh_key]), arm_world))
+        # ForeArm: re-bake against the (now correctly-cascaded) animated arm.
+        fore_key = f'{side}ForeArm'
+        if fore_key in animated_world_q and fore_key in out and arm_key in animated_world_q:
+            fore_world = animated_world_q[fore_key]
+            out[fore_key] = quat_normalize(
+                quat_mul(quat_inverse(animated_world_q[arm_key]), fore_world))
+
     return out, animated_world_q
 
 
@@ -505,16 +708,65 @@ def solve_hand_frame(pose, hand_lm, side, rig, forearm_anim_world_q=None, hand_l
     # Palm normal in body world: cross of (index-wrist, pinky-wrist) using
     # the same image-derived landmarks for consistency. Falls back to
     # hand_world's palm normal if image data is missing.
-    obs_palm_normal = None
-    if hand_lm_img is not None:
+    #
+    # The palm normal controls the wrist's ROLL around its forward axis
+    # (pronation/supination). It goes degenerate in two cases:
+    #   - The cross-product magnitude is tiny (fingers nearly collinear
+    #     with the index-wrist-pinky triangle nearly flat from the camera).
+    #   - The palm normal lies along the forward axis (palm and forward
+    #     are parallel \u2014 not a real physical pose, but MediaPipe noise
+    #     can produce it).
+    # When the palm normal is unreliable, we fall back to deriving roll
+    # from the FOREARM up direction (the parent bone's natural roll axis),
+    # making the wrist follow the arm instead of flipping randomly.
+    def _compute_palm_normal(use_img):
+        if not use_img:
+            return triangle_normal(h_world[HM.WRIST], h_world[HM.INDEX1], h_world[HM.PINKY1]), None
+        if hand_lm_img is None:
+            return None, None
         hi = np.asarray(hand_lm_img)
-        if hi.shape[0] >= 21:
-            w  = np.array([hi[HM.WRIST  ][0], -hi[HM.WRIST  ][1], -hi[HM.WRIST  ][2]])
-            i_ = np.array([hi[HM.INDEX1 ][0], -hi[HM.INDEX1 ][1], -hi[HM.INDEX1 ][2]])
-            p_ = np.array([hi[HM.PINKY1 ][0], -hi[HM.PINKY1 ][1], -hi[HM.PINKY1 ][2]])
-            obs_palm_normal = triangle_normal(w, i_, p_)
+        if hi.shape[0] < 21:
+            return None, None
+        w  = np.array([hi[HM.WRIST  ][0], -hi[HM.WRIST  ][1], -hi[HM.WRIST  ][2]])
+        i_ = np.array([hi[HM.INDEX1 ][0], -hi[HM.INDEX1 ][1], -hi[HM.INDEX1 ][2]])
+        p_ = np.array([hi[HM.PINKY1 ][0], -hi[HM.PINKY1 ][1], -hi[HM.PINKY1 ][2]])
+        cross = np.cross(i_ - w, p_ - w)
+        return triangle_normal(w, i_, p_), float(np.linalg.norm(cross))
+
+    obs_palm_normal = None
+    cross_mag = None
+    if hand_lm_img is not None:
+        obs_palm_normal, cross_mag = _compute_palm_normal(True)
     if obs_palm_normal is None:
-        obs_palm_normal = triangle_normal(h_world[HM.WRIST], h_world[HM.INDEX1], h_world[HM.PINKY1])
+        obs_palm_normal, _ = _compute_palm_normal(False)
+
+    # Detect degenerate palm normal:
+    #   (a) cross magnitude very small (palm nearly flat in image plane),
+    #   (b) palm normal too parallel to the forward axis.
+    fwd_norm = obs_forward / (np.linalg.norm(obs_forward) + 1e-12)
+    pn_norm  = obs_palm_normal / (np.linalg.norm(obs_palm_normal) + 1e-12)
+    collinearity = abs(float(np.dot(fwd_norm, pn_norm)))
+    degenerate = (cross_mag is not None and cross_mag < 1e-4) or collinearity > 0.95
+    if degenerate:
+        # Fall back: derive a palm normal from the forearm world frame so
+        # the wrist roll follows the parent arm bone.
+        forearm_bone_name = f'{side}ForeArm'
+        if forearm_anim_world_q is not None:
+            parent_q = forearm_anim_world_q
+        elif forearm_bone_name in rig.name_to_idx:
+            parent_q = rig.rest_world_q[rig.name_to_idx[forearm_bone_name]]
+        else:
+            parent_q = None
+        if parent_q is not None:
+            # The bone's local "up" direction in its own frame is +Y.
+            # Rotate by the parent's world quat to get a forearm-aligned
+            # up vector in world coords, then orthogonalize against fwd.
+            local_up = np.array([0.0, 1.0, 0.0])
+            world_up = quat_rotate_vec(parent_q, local_up)
+            world_up = world_up - fwd_norm * float(np.dot(world_up, fwd_norm))
+            wun = float(np.linalg.norm(world_up))
+            if wun > 1e-6:
+                obs_palm_normal = world_up / wun
 
     # Build REST hand frame from avatar rest world positions:
     hand_bone = f'{side}Hand'
@@ -644,6 +896,46 @@ def smooth_quats(seq, window=5):
             acc = slerp(acc, q, 1.0 / k)
         out.append(acc)
     return out
+
+
+def deadband_quats(seq, min_delta_rad=0.05):
+    """Suppress tiny frame-to-frame rotation jitter.
+
+    Keeps each frame's value unless its angular distance from the previously
+    accepted value is below `min_delta_rad`; in that case the previous value
+    is reused. This filters out high-frequency MediaPipe jitter on the
+    tiny finger bones without affecting deliberate finger curls.
+    """
+    if min_delta_rad <= 0 or not seq:
+        return seq
+    out = [None] * len(seq)
+    prev = None
+    for i, q in enumerate(seq):
+        if q is None:
+            out[i] = None
+            continue
+        if prev is None:
+            out[i] = q
+            prev = q
+            continue
+        # Angular distance between quaternions: theta = 2 * acos(|<a, b>|)
+        dot = abs(float(np.clip(np.dot(prev, q), -1.0, 1.0)))
+        theta = 2.0 * math.acos(dot)
+        if theta < min_delta_rad:
+            out[i] = prev          # snap to previous (drop jitter)
+        else:
+            out[i] = q
+            prev = q
+    return out
+
+
+def is_finger_bone(name):
+    """Match Mixamo/RPM finger bone naming patterns:
+    e.g. RightHandIndex1, LeftHandMiddle2, RightHandThumb3."""
+    if not name: return False
+    return (('HandThumb'  in name) or ('HandIndex'  in name)
+         or ('HandMiddle' in name) or ('HandRing'   in name)
+         or ('HandPinky'  in name))
 
 
 def forward_fill(seq):
@@ -836,6 +1128,15 @@ def main():
     #     trailing buffer frames added by --trim-trailing.
     #   - For everything else (spine, fingers, etc.): use the avatar's own
     #     rest local as before.
+    # Finger bones get a wider smoothing window and a small deadband filter
+    # to suppress MediaPipe's per-frame jitter on the tiny finger joints,
+    # which otherwise causes a buzzy finger-curl that doesn't match the
+    # actual hand pose. The wider window (default 11 frames) is roughly half
+    # a second at 25fps \u2014 small enough to keep finger transitions sharp
+    # but big enough to eliminate single-frame outliers.
+    FINGER_SMOOTH_WINDOW = max(args.smooth, 11)
+    FINGER_DEADBAND_RAD  = 0.05  # ~2.9 degrees; below this we drop the change
+
     tracks = {}
     for b, seq in tracks_raw.items():
         if b in relaxed_local:
@@ -847,7 +1148,11 @@ def main():
         else:
             rest_local = quat_identity()
         seq = [s if s is not None else rest_local for s in seq]
-        seq = smooth_quats(seq, args.smooth)
+        if is_finger_bone(b):
+            seq = smooth_quats(seq, FINGER_SMOOTH_WINDOW)
+            seq = deadband_quats(seq, FINGER_DEADBAND_RAD)
+        else:
+            seq = smooth_quats(seq, args.smooth)
         seq = [s if s is not None else rest_local for s in seq]
         tracks[b] = seq
 

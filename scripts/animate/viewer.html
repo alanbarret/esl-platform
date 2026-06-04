@@ -132,8 +132,30 @@ loader.load(modelUrl, (gltf) => {
   const upperHeight = (headY - hipsY) * 1.6; // include some padding
   // Distance so upperHeight fits ~70% of frame height at fov=35°
   const cameraDistance = upperHeight / (2 * Math.tan(THREE.MathUtils.degToRad(35) / 2)) / 0.7;
-  camera.position.set(0, targetY, cameraDistance);
-  camera.lookAt(0, targetY, 0);
+  // Optional camera view override: ?view=side (right-side profile) or
+  // ?view=front (default). Used by the QA harness to render the avatar
+  // from multiple angles for movement verification.
+  const urlParams = new URLSearchParams(location.search);
+  const view = urlParams.get('view') || 'front';
+  // Side-view naming uses the SUBJECT'S anatomy (not world axes):
+  //   left  = subject's left side  => camera at +X (subject-left = +X in our world)
+  //   right = subject's right side => camera at -X
+  //   side  = alias for 'right' (legacy)
+  //   back  = camera at -Z
+  //   front = camera at +Z (default)
+  if (view === 'left') {
+    camera.position.set(cameraDistance, targetY, 0);
+    camera.lookAt(0, targetY, 0);
+  } else if (view === 'right' || view === 'side') {
+    camera.position.set(-cameraDistance, targetY, 0);
+    camera.lookAt(0, targetY, 0);
+  } else if (view === 'back') {
+    camera.position.set(0, targetY, -cameraDistance);
+    camera.lookAt(0, targetY, 0);
+  } else {
+    camera.position.set(0, targetY, cameraDistance);
+    camera.lookAt(0, targetY, 0);
+  }
   window.__renderReady = true;
 }, undefined, (err) => {
   console.error('GLTF load error:', err);
